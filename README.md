@@ -1,207 +1,125 @@
 # AI Inventory Intelligence
 
-**Enterprise-grade Inventory Optimization & Demand Forecasting Platform**
+A Streamlit-based inventory analytics and decision-support platform combining demand forecasting, inventory policy optimization, scenario analysis, replenishment planning, and supplier risk intelligence.
 
-A Streamlit-based analytics platform for advanced inventory management using LightGBM forecasting models and DuckDB analytics.
+> **Repository status:** Public, code-only repository. The application requires external datasets, processed data, and trained model artifacts that are intentionally not stored in GitHub.
 
----
+## Platform modules
 
-## Business Problem
+1. **Executive Dashboard** — inventory health indicators, valuation, safety-stock buffers, and operational summaries.
+2. **Demand Forecasting** — global LightGBM forecasting with P10/P50/P90 quantile outputs and a 28-day forecast horizon.
+3. **Inventory Optimization** — safety stock, reorder points, coverage, and segment-aware inventory policies.
+4. **Scenario Simulator** — interactive demand and supplier-constraint scenarios for policy analysis.
+5. **Replenishment & Purchase Orders** — reorder recommendations, lead-time inputs, and suggested order quantities.
+6. **Supplier Risk & Intelligence** — supplier concentration, delivery and quality indicators, and risk classification.
+7. **Audit & Governance** — model registry information, policy configuration, data lineage, and system health.
 
-Traditional inventory management struggles with:
-- Demand variability and forecast uncertainty
-- Multi-echelon supply chain complexity
-- Supplier concentration risk
-- Safety stock optimization across 30,490 item-stores
+## Technical architecture
 
-This platform provides data-driven solutions using machine learning to optimize inventory policies and mitigate supply chain risks.
+| Layer | Technologies | Responsibility |
+|---|---|---|
+| User interface | Streamlit | Interactive application and navigation |
+| Analytics and visualization | Pandas, NumPy, Plotly, SciPy | Data preparation, metrics, statistical calculations, and charts |
+| Forecasting | LightGBM | Global and quantile demand forecasting |
+| Data storage and querying | DuckDB, Parquet, CSV | Analytical tables and persisted pipeline outputs |
+| Configuration | YAML | Inventory policy parameters |
+| Application logic | Python | Data access, forecasting, inventory logic, validation, and reporting |
 
----
+### High-level data flow
 
-## Seven Application Modules
+```text
+M5 source data
+    ↓
+Data preparation and feature engineering
+    ↓
+LightGBM forecasting and quantile outputs
+    ↓
+Inventory planning and supplier intelligence
+    ↓
+DuckDB / Parquet analytical outputs
+    ↓
+Seven Streamlit application modules
+```
 
-### 1. Executive Dashboard
-Inventory valuation, safety stock buffers, and operational health metrics across 30,490 item-stores. Features:
-- Key Risk Indicators (KRIs)
-- Inventory health KPIs
-- Executive-level summary views
+## Data requirements
 
-### 2. Demand Forecasting
-LightGBM global recursive forecasts with P10/P50/P90 uncertainty bands (28-day horizon). Features:
-- Quantile forecasting for risk-aware planning
-- Rolling-origin backtest validation (WAPE 0.7487)
-- Forecast trajectory visualization
+This repository contains application code, configuration, and setup documentation. It does **not** contain project datasets or runtime artifacts.
 
-### 3. Inventory Optimization
-Safety stock, reorder points, coverage days, and segment-differentiated policies across 30,490 item-stores. Features:
-- EOQ-based optimization
-- Service level differentiation (95%/97.5%)
-- Policy simulation capabilities
+Excluded resources include:
+- Raw M5 CSV files
+- Processed Parquet datasets and DuckDB database
+- Trained LightGBM model files
+- Training checkpoints and intermediate artifacts
 
-### 4. Scenario Simulator
-Interactive policy simulation with supplier constraints and demand scenarios. Features:
-- Monte Carlo simulation
-- Supplier risk integration
-- Coverage analysis under disruption scenarios
+The full local project data footprint has been estimated at approximately **4.1 GB**. Exact storage requirements depend on generated artifacts and local pipeline state.
 
-### 5. Replenishment & Purchase Orders
-Reorder point generation and purchase order recommendations. Features:
-- Automated ROP calculation
-- Lead time integration
-- Order quantity recommendations
+The application expects files under paths defined in `src/config.py`, including `data/raw/`, `data/processed/forecasting/`, `data/processed/supplier_intelligence/`, and `models/`.
 
-### 6. Supplier Risk & Intelligence
-Supplier concentration analysis, risk KPIs, and portfolio coverage metrics. Features:
-- Herfindahl-Hirschman Index (HHI) analysis
-- Critical/High risk supplier identification
-- Single-source exposure tracking
+See **[DATA_SETUP.md](./DATA_SETUP.md)** before attempting to run the application.
 
-### 7. Audit & Governance
-Model versioning, policy tracking, and forecast lineage. Features:
-- Model metadata tracking
-- Policy change history
-- Audit trail generation
+**Methodology note:** The application describes supplier master, assignment, performance, and risk data as synthetic/simulated demonstration data. They should not be interpreted as verified real-world supplier records or actual supplier performance.
 
----
+## Getting started
 
-## Technology Stack
-
-| Component | Technology |
-|-----------|------------|
-| **Frontend** | Streamlit 1.68+ |
-| **Visualization** | Plotly 5.20+ |
-| **Database** | DuckDB 1.2+ |
-| **ML Framework** | LightGBM 4.5+ |
-| **Data Processing** | Pandas 2.2+, NumPy 2.0+ |
-| **Statistics** | SciPy 1.13+ |
-
----
-
-## Data Setup Required
-
-⚠️ **This repository contains application code only. The application DOES NOT run without external data sources.**
-
-**What is included:**
-- Source code (`app.py`, `src/`, `config/`)
-- Configuration files (`.streamlit/config.toml`, `requirements.txt`)
-- Documentation (`README.md`, `DATA_SETUP.md`)
-
-**What is NOT included (excluded via .gitignore):**
-- Raw data files (M5 datasets, CSVs)
-- Processed Parquet files and DuckDB database
-- Trained LightGBM models
-- All checkpoints
-
-**Total data size: ~4.1 GB** — This exceeds GitHub's 1 GB limit and Streamlit Cloud's capacity.
-
-**For deployment:** See [DATA_SETUP.md](./DATA_SETUP.md) for detailed instructions on obtaining and generating the required resources.
-
----
-
-## Installation
+Clone the repository:
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-org/AI-Inventory-Intelligence.git
+git clone https://github.com/ismailvankhar789-wq/AI-Inventory-Intelligence.git
 cd AI-Inventory-Intelligence
+```
 
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+Create a virtual environment and install dependencies:
 
-# Install dependencies
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
----
-
-## Quick Start
+After obtaining or generating the required data and model artifacts as described in [DATA_SETUP.md](./DATA_SETUP.md), launch the app:
 
 ```bash
-# Run the application (after setting up data - see DATA_SETUP.md)
 streamlit run app.py
 ```
 
-The application will open in your browser at `http://localhost:8501`.
+The local Streamlit server normally opens at http://localhost:8501.
 
-**Note:** Without data files, the app will show warnings and limited functionality. See [DATA_SETUP.md](./DATA_SETUP.md) to set up your data environment.
+> Running without the required data and model artifacts will result in missing-data warnings, empty or fallback displays, and unavailable forecasting or optimization functionality. Installing dependencies alone is not sufficient to reproduce the full application.
 
----
+## Repository structure
 
-## Configuration
-
-Policy parameters can be configured via `config/policy.yaml`:
-
-```yaml
-lead_time_days: 7
-review_period_days: 7
-service_level_regular: 0.95
-service_level_critical: 0.975
-horizon_days: 28
-ordering_cost: 50.0
-holding_cost_rate: 0.2
-```
-
----
-
-## Project Structure
-
-```
+```text
 AI-Inventory-Intelligence/
-├── app.py                      # Main Streamlit application
-├── requirements.txt            # Python dependencies
+├── app.py
+├── requirements.txt
+├── README.md
+├── DATA_SETUP.md
 ├── .streamlit/
-│   └── config.toml            # Streamlit configuration (light theme)
+│   └── config.toml
 ├── config/
-│   └── policy.yaml            # Policy parameters
-├── data/
-│   ├── raw/                     # M5 raw data (4+ files)
-│   ├── processed/
-│   │   ├── forecasting/         # Processed forecasts and features
-│   │   ├── supplier_intelligence/
-│   │   └── chunks_rebuild/
-│   └── dashboard_summaries_candidate/
-├── models/                      # LightGBM models (28+ files)
-├── checkpoints/                 # Training checkpoints (2 files)
-├── src/
-│   ├── config.py                # Central configuration
-│   ├── model_registry.py        # Model loading utilities
-│   ├── data_access.py           # Data loading layer
-│   ├── inventory_engine.py      # Inventory optimization logic
-│   └── ...
-└── tests/                       # Test suite
+│   └── policy.yaml
+└── src/
+    ├── config.py
+    ├── data_access.py
+    ├── data_pipeline.py
+    ├── forecasting_models.py
+    ├── inventory_engine.py
+    ├── model_registry.py
+    ├── run_inference.py
+    └── sql/
 ```
 
----
+## Deployment status
 
-## Development
+The source repository is public, but a live hosted application is **not yet available**. Hosting requires an environment with sufficient memory, CPU, and access to the excluded data and model artifacts. These resources should remain outside the public source repository.
 
-### Running Tests
-```bash
-pytest tests/
-```
+## Project notes
 
-### Data Pipeline
-Data processing and model training is handled by scripts in `src/`:
-- `run_phase2_training.py` - Model training
-- `rebuild_full.py` - End-to-end data processing
-- `generate_reports.py` - Report generation
-
----
+- Inventory policy defaults are maintained in `config/policy.yaml`.
+- Centralized file locations and application constants are maintained in `src/config.py`.
+- Forecasting, inventory, data-access, validation, and reporting logic are organized under `src/`.
+- The reported WAPE value of 0.7487 is a project backtesting result; interpret it in the context of its evaluation horizon, sampling, and metric definition.
 
 ## License
 
-This project is for internal enterprise use. Contact the maintainers for licensing Information.
-
----
-
-## Version History
-
-- **v1.0** - Initial release with full inventory intelligence suite
-  - Executive Dashboard
-  - Demand Forecasting with LightGBM
-  - Inventory Optimization module
-  - Scenario Simulator
-  - Replenishment & PO generation
-  - Supplier Risk analytics
-  - Audit & Governance
+No open-source license is currently included. Unless a license is added, reuse and redistribution are not granted by this repository.
