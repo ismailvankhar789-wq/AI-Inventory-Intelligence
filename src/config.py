@@ -37,7 +37,7 @@ ANALYTICS_DB = DATA_DIR / "inventory_analytics.duckdb"
 SEGMENT_SUMMARY = DATA_DIR / "stage5_segment_summary_v2.csv"
 
 # M5 raw data for historical actuals
-M5_SALES_CSV = RAW_DIR / "sales_train_validation.csv"
+M5_SALES_CSV = RAW_DIR / "sales_train_validation.csv.gz"
 M5_CALENDAR_CSV = RAW_DIR / "calendar.csv"
 
 # Supplier Intelligence paths

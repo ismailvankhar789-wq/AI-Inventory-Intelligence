@@ -74,16 +74,6 @@ htmlcov/
 *.pkl filter=lfs diff=lfs merge=lfs -text
 *.csv filter=lfs diff=lfs merge=lfs -text
 
-# Directories with large files
-data/raw/
-data/processed/forecasting/
-models/
-checkpoints/
-
-# Individual large files (if needed for reference)
-!data/raw/calendar.csv
-!data/raw/README.md  # Just a placeholder file
-
 # Screenshots and generated images
 dashboard_*.png
 executive_dashboard.png
