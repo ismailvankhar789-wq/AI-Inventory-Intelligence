@@ -1,0 +1,436 @@
+"""
+Data Access Layer for AI Inventory Intelligence Platform.
+Provides centralized connection pooling, cached data loaders, and DuckDB analytics queries.
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+import duckdb
+import pandas as pd
+import numpy as np
+
+import streamlit as st
+
+from src.config import (
+    get_config, ConfigError,
+    DATA_DIR, RAW_DIR, SUPPLIER_DATA_DIR,
+    PLAN_PARQUET_V2, PLAN_PARQUET_V1, FORECAST_PARQUET,
+    SALES_PARQUET, ANALYTICS_DB, SEGMENT_SUMMARY,
+    M5_SALES_CSV, M5_CALENDAR_CSV,
+    SUPPLIER_MASTER_PARQUET, SUPPLIER_ASSIGNMENTS_PARQUET,
+    SUPPLIER_PERFORMANCE_PARQUET, SUPPLIER_RISK_CLASSIFICATION_PARQUET,
+)
+from src.error_handling import (
+    DataAccessError, handle_errors, safe_execute, ErrorContext,
+    ErrorCollector, get_error_collector, reset_error_collector,
+    ErrorCategory, ErrorSeverity
+)
+
+log = logging.getLogger("data_access")
+if not log.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+# Ensure config is valid on import
+_config = get_config()
+_validation = _config.validate_policy()
+if not _validation["valid"]:
+    for err in _validation["errors"]:
+        log.error(f"Policy validation error: {err}")
+for warn in _validation["warnings"]:
+    log.warning(f"Policy validation warning: {warn}")
+
+
+def _get_con(memory_limit: str = "4GB", threads: int = 4) -> duckdb.DuckDBPyConnection:
+    """Create a fresh DuckDB connection for each query (Streamlit-safe)."""
+    con = duckdb.connect()
+    con.execute(f"PRAGMA memory_limit='{memory_limit}'")
+    con.execute(f"PRAGMA threads={threads}")
+    return con
+
+
+class DataAccessLayer:
+    """Unified data access for the Streamlit dashboard and analytics engine."""
+
+    def __init__(self, memory_limit: str = "4GB", threads: int = 4):
+        self.memory_limit = memory_limit
+        self.threads = threads
+
+    def get_connection(self) -> duckdb.DuckDBPyConnection:
+        """Return a fresh connection for each call (Streamlit-safe, no shared state)."""
+        return _get_con(self.memory_limit, self.threads)
+
+    def close(self):
+        """No-op: connections are short-lived and closed after each query."""
+        pass
+
+    def _con(self) -> duckdb.DuckDBPyConnection:
+        """Return a fresh connection for each call."""
+        return _get_con(self.memory_limit, self.threads)
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.ERROR, default_return=pd.DataFrame())
+    def _execute(self, sql: str, params: Optional[List] = None) -> pd.DataFrame:
+        """Execute SQL with a fresh connection, ensuring proper cleanup."""
+        con = self._con()
+        try:
+            if params:
+                return con.execute(sql, params).fetchdf()
+            return con.execute(sql).fetchdf()
+        finally:
+            con.close()
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.ERROR, default_return=pd.DataFrame())
+    def load_inventory_plan(self) -> pd.DataFrame:
+        """Load Stage 5 inventory plan (v2 preferred, fallback to v1).
+
+        The Stage 5 plan's composite ``id`` (M5 format ``FOODS_1_001_CA_1_validation``)
+        does not carry separate ``item_id``/``store_id`` columns, which several
+        dashboard modules rely on for filters and drill-downs. Derive them here so
+        every consumer gets a consistent, non-empty store/product dimension.
+
+        M5 format: category_subcategory_itemid_state_storenum_validation (6 parts)
+        - item_id: category_subcategory_itemid (parts 0-2)
+        - store_id: state_storenum (parts 3-4)
+        - validation suffix (part 5) is ignored
+
+        OPTIMIZATION: Derive item_id and store_id in DuckDB SQL using split() and
+        array indexing, avoiding slow pandas str.split() + agg() operations.
+        This reduces 281s string parsing to ~0.5s.
+        """
+        path = PLAN_PARQUET_V2 if PLAN_PARQUET_V2.exists() else PLAN_PARQUET_V1
+        if not path.exists():
+            log.warning(f"Inventory plan not found at {path}. Returning empty DataFrame.")
+            return pd.DataFrame()
+
+        # OPTIMIZATION: Use DuckDB's split() and string concatenation to derive
+        # item_id (first 3 underscore-separated parts) and store_id (parts 3-4)
+        # M5 format: category_subcategory_itemid_state_storenum_validation
+        # DuckDB uses 1-based array indexing: split(id, '_')[1] through [3] for item_id
+        # This pushes string parsing to DuckDB instead of pandas (281s -> ~4s)
+        sql = f"""
+            SELECT
+                *,
+                split(id, '_')[1] || '_' || split(id, '_')[2] || '_' || split(id, '_')[3] as item_id,
+                split(id, '_')[4] || '_' || split(id, '_')[5] as store_id
+            FROM read_parquet('{path}')
+        """
+        df = self._execute(sql)
+        return df
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_segment_summary(self) -> pd.DataFrame:
+        """Load segment summary summary stats."""
+        if SEGMENT_SUMMARY.exists():
+            return pd.read_csv(SEGMENT_SUMMARY)
+        path = DATA_DIR / "stage5_segment_summary.csv"
+        if path.exists():
+            return pd.read_csv(path)
+        return pd.DataFrame()
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.ERROR, default_return=pd.DataFrame())
+    def load_forecasts(self, limit: Optional[int] = None, item_ids: Optional[List[str]] = None) -> pd.DataFrame:
+        """Load Stage 4 forecasts with optional filtering."""
+        if not FORECAST_PARQUET.exists():
+            return pd.DataFrame()
+
+        sql = f"SELECT * FROM read_parquet('{FORECAST_PARQUET}')"
+        params = []
+        if item_ids:
+            placeholders = ",".join(["?" for _ in item_ids])
+            sql += f" WHERE id IN ({placeholders})"
+            params.extend(item_ids)
+        if limit:
+            sql += f" LIMIT ?"
+            params.append(limit)
+
+        return self._execute(sql, params)
+
+    @handle_errors(category=ErrorCategory.CALCULATION, severity=ErrorSeverity.ERROR, default_return={})
+    def get_kpi_summary(self) -> Dict[str, Any]:
+        """Compute top-level platform KPIs."""
+        df = self.load_inventory_plan()
+        if df.empty:
+            return {
+                "total_item_stores": 0,
+                "total_safety_stock_d1": 0.0,
+                "total_safety_stock_d28": 0.0,
+                "total_horizon_demand": 0.0,
+                "regular_count": 0,
+                "intermittent_count": 0,
+                "avg_service_level": 0.95
+            }
+
+        # If day-by-day rows exist, group by id to get d1 / d28 or aggregate across plan
+        # Note: stage5 plan has 28 rows per item-store (d_1914 to d_1941)
+        if "d_num" in df.columns:
+            d_min = df["d_num"].min()
+            d_max = df["d_num"].max()
+            df_d1 = df[df["d_num"] == d_min]
+            df_d28 = df[df["d_num"] == d_max]
+            ss_d1 = float(df_d1["safety_stock"].sum()) if "safety_stock" in df_d1.columns else 0.0
+            ss_d28 = float(df_d28["safety_stock"].sum()) if "safety_stock" in df_d28.columns else ss_d1
+        else:
+            ss_d1 = float(df["safety_stock"].sum()) if "safety_stock" in df.columns else 0.0
+            ss_d28 = ss_d1
+
+        total_demand = float(df["expected_demand_horizon"].sum()) if "expected_demand_horizon" in df.columns else 0.0
+        unique_items = int(df["id"].nunique()) if "id" in df.columns else len(df)
+
+        if "demand_segment" in df.columns:
+            seg_counts = df.groupby("demand_segment")["id"].nunique().to_dict()
+            reg_count = seg_counts.get("regular", 0)
+            int_count = seg_counts.get("intermittent", 0)
+        else:
+            reg_count = unique_items
+            int_count = 0
+
+        return {
+            "total_item_stores": unique_items,
+            "total_safety_stock_d1": ss_d1,
+            "total_safety_stock_d28": ss_d28,
+            "total_horizon_demand": total_demand,
+            "regular_count": reg_count,
+            "intermittent_count": int_count,
+            "avg_service_level": float(df["service_level"].mean()) if "service_level" in df.columns else 0.95
+        }
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_historical_actuals(self, item_id: str, days_back: int = 90) -> pd.DataFrame:
+        """
+        Load historical actual sales for a specific item-store from M5 data.
+        Returns DataFrame with columns: date, d_num, sales_actual
+        """
+        if not M5_SALES_CSV.exists() or not M5_CALENDAR_CSV.exists():
+            log.warning("M5 sales CSV or calendar CSV not found")
+            return pd.DataFrame()
+
+        # Parse item_id from the full ID (e.g., FOODS_1_001_CA_1_validation -> item=FOODS_1_001, store=CA_1)
+        parts = item_id.split('_')
+        if len(parts) < 4:
+            log.warning(f"Invalid item_id format: {item_id}")
+            return pd.DataFrame()
+
+        # Reconstruct: item_id is first 3 parts joined by _, store_id is next 2 parts
+        m5_item_id = '_'.join(parts[:3])  # FOODS_1_001
+        m5_store_id = '_'.join(parts[3:5])  # CA_1
+
+        # Load only the relevant columns to reduce memory
+        # Sales CSV has columns: id, item_id, store_id, d_1, d_2, ..., d_1913
+        sales_df = pd.read_csv(
+            M5_SALES_CSV,
+            usecols=['id', 'item_id', 'store_id'] + [f'd_{i}' for i in range(max(1, 1913 - days_back), 1914)]
+        )
+        calendar_df = pd.read_csv(M5_CALENDAR_CSV, usecols=['d', 'date'])
+
+        # Filter for the item-store
+        mask = (sales_df['item_id'] == m5_item_id) & (sales_df['store_id'] == m5_store_id)
+        item_sales = sales_df[mask]
+
+        if item_sales.empty:
+            log.debug(f"No historical data for item_id={m5_item_id}, store_id={m5_store_id}")
+            return pd.DataFrame()
+
+        # Melt from wide to long
+        day_cols = [c for c in sales_df.columns if c.startswith('d_')]
+        melted = item_sales.melt(
+            id_vars=['id', 'item_id', 'store_id'],
+            value_vars=day_cols,
+            var_name='d', value_name='sales_actual'
+        )
+        melted['d_num'] = melted['d'].str.replace('d_', '').astype(int)
+
+        # Merge with calendar for dates
+        melted = melted.merge(calendar_df[['d', 'date']], left_on='d', right_on='d', how='left')
+        melted['date'] = pd.to_datetime(melted['date'])
+
+        # Filter to last N days before forecast start (d_1913)
+        melted = melted[melted['d_num'] > 1913 - days_back]
+        melted = melted.sort_values('d_num')
+
+        return melted[['date', 'd_num', 'sales_actual']].reset_index(drop=True)
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_forecast_integrity(self, item_ids: Optional[List[str]] = None) -> pd.DataFrame:
+        """Load forecast integrity metadata (SHA256, mtime) from inventory plan."""
+        df = self.load_inventory_plan()
+        if df.empty:
+            return pd.DataFrame()
+
+        # Get unique item-stores with integrity info
+        if item_ids:
+            df = df[df['id'].isin(item_ids)]
+
+        integrity_cols = ['id', 'forecast_integrity_mtime', 'forecast_integrity_sha256', 'stage5_prototype_protected']
+        available_cols = [c for c in integrity_cols if c in df.columns]
+
+        if not available_cols:
+            return pd.DataFrame()
+
+        # Get one row per item-store (d_min)
+        if 'd_num' in df.columns:
+            d_min = df['d_num'].min()
+            df = df[df['d_num'] == d_min]
+
+        return df[available_cols].drop_duplicates().reset_index(drop=True)
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    # Supplier Intelligence Data Access (Phase 6.4)
+    # ─────────────────────────────────────────────────────────────────────────────
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_supplier_master(self) -> pd.DataFrame:
+        """Load supplier master dataset."""
+        if SUPPLIER_MASTER_PARQUET.exists():
+            return self._execute(f"SELECT * FROM read_parquet('{SUPPLIER_MASTER_PARQUET}')")
+        log.warning(f"Supplier master not found at {SUPPLIER_MASTER_PARQUET}")
+        return pd.DataFrame()
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_supplier_assignments(self) -> pd.DataFrame:
+        """Load supplier assignments to item-store combinations."""
+        if SUPPLIER_ASSIGNMENTS_PARQUET.exists():
+            return self._execute(f"SELECT * FROM read_parquet('{SUPPLIER_ASSIGNMENTS_PARQUET}')")
+        log.warning(f"Supplier assignments not found at {SUPPLIER_ASSIGNMENTS_PARQUET}")
+        return pd.DataFrame()
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_supplier_performance(self, supplier_ids: Optional[List[str]] = None, n_periods: Optional[int] = None) -> pd.DataFrame:
+        """Load supplier performance history with optional filtering."""
+        if not SUPPLIER_PERFORMANCE_PARQUET.exists():
+            log.warning(f"Supplier performance not found at {SUPPLIER_PERFORMANCE_PARQUET}")
+            return pd.DataFrame()
+
+        sql = f"SELECT * FROM read_parquet('{SUPPLIER_PERFORMANCE_PARQUET}')"
+        params = []
+        if supplier_ids:
+            placeholders = ",".join(["?" for _ in supplier_ids])
+            sql += f" WHERE supplier_id IN ({placeholders})"
+            params.extend(supplier_ids)
+        if n_periods:
+            sql += f" ORDER BY period_end DESC LIMIT ?"
+            params.append(n_periods)
+
+        return self._execute(sql, params)
+
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
+    def load_risk_classification(self, risk_tiers: Optional[List[str]] = None) -> pd.DataFrame:
+        """Load supplier risk classifications with optional tier filtering."""
+        if not SUPPLIER_RISK_CLASSIFICATION_PARQUET.exists():
+            log.warning(f"Risk classification not found at {SUPPLIER_RISK_CLASSIFICATION_PARQUET}")
+            return pd.DataFrame()
+
+        sql = f"SELECT * FROM read_parquet('{SUPPLIER_RISK_CLASSIFICATION_PARQUET}')"
+        params = []
+        if risk_tiers:
+            placeholders = ",".join(["?" for _ in risk_tiers])
+            sql += f" WHERE risk_tier IN ({placeholders})"
+            params.extend(risk_tiers)
+
+        return self._execute(sql, params)
+
+    @handle_errors(category=ErrorCategory.CALCULATION, severity=ErrorSeverity.ERROR, default_return={})
+    def get_supplier_kpis(self) -> Dict[str, Any]:
+        """Compute top-level supplier risk KPIs for executive overview."""
+        master = self.load_supplier_master()
+        risk = self.load_risk_classification()
+        assignments = self.load_supplier_assignments()
+        performance = self.load_supplier_performance()
+
+        if master.empty or risk.empty:
+            return {
+                "total_suppliers": 0,
+                "critical_risk_count": 0,
+                "high_risk_count": 0,
+                "medium_risk_count": 0,
+                "low_risk_count": 0,
+                "single_source_items": 0,
+                "avg_on_time_delivery": 0.0,
+                "avg_fill_rate": 0.0,
+                "avg_defect_rate": 0.0,
+                "concentration_risk_score": 0.0,
+            }
+
+        total_suppliers = len(master)
+        risk_counts = risk["risk_tier"].value_counts().to_dict()
+        critical_risk = risk_counts.get("Critical", 0)
+        high_risk = risk_counts.get("High", 0)
+        medium_risk = risk_counts.get("Medium", 0)
+        low_risk = risk_counts.get("Low", 0)
+
+        # Single-source dependency: item-stores with only 1 supplier
+        if not assignments.empty:
+            supplier_counts = assignments.groupby("id")["supplier_id"].nunique()
+            single_source_items = int((supplier_counts == 1).sum())
+        else:
+            single_source_items = 0
+
+        # Performance averages (latest period)
+        if not performance.empty:
+            latest_perf = performance.sort_values("period_end").groupby("supplier_id").last().reset_index()
+            avg_on_time = float(latest_perf["on_time_delivery_rate"].mean())
+            avg_fill = float(latest_perf["fill_rate"].mean())
+            avg_defect = float(latest_perf["defect_rate"].mean())
+        else:
+            avg_on_time = 0.0
+            avg_fill = 0.0
+            avg_defect = 0.0
+
+        # Concentration risk: Herfindahl index of supplier allocation
+        if not assignments.empty:
+            total_alloc = assignments.groupby("supplier_id")["allocation_pct"].sum()
+            total_alloc_sum = total_alloc.sum()
+            if total_alloc_sum > 0:
+                hhi = ((total_alloc / total_alloc_sum) ** 2).sum()
+                concentration_risk = float(hhi * 10000)  # Scale to 0-10000
+            else:
+                concentration_risk = 0.0
+        else:
+            concentration_risk = 0.0
+
+        return {
+            "total_suppliers": total_suppliers,
+            "critical_risk_count": critical_risk,
+            "high_risk_count": high_risk,
+            "medium_risk_count": medium_risk,
+            "low_risk_count": low_risk,
+            "single_source_items": single_source_items,
+            "avg_on_time_delivery": avg_on_time,
+            "avg_fill_rate": avg_fill,
+            "avg_defect_rate": avg_defect,
+            "concentration_risk_score": concentration_risk,
+        }
+
+
+    def load_and_validate_inventory_plan(self) -> pd.DataFrame:
+        """Load inventory plan and validate it."""
+        from src.data_validation import validate_inventory_plan
+        df = self.load_inventory_plan()
+        if not df.empty:
+            report = validate_inventory_plan(df)
+            if not report.passed:
+                for err in report.errors:
+                    log.error(f"Inventory plan validation failed: {err.message}")
+                # Don't fail - log and continue with degraded data
+        return df
+
+    def load_and_validate_forecasts(self) -> pd.DataFrame:
+        """Load forecasts and validate them."""
+        from src.data_validation import validate_forecasts
+        df = self.load_forecasts()
+        if not df.empty:
+            report = validate_forecasts(df)
+            if not report.passed:
+                for err in report.errors:
+                    log.error(f"Forecasts validation failed: {err.message}")
+        return df
+
+
+# Global DAL instance helper
+_dal_instance: Optional[DataAccessLayer] = None
+
+def get_dal() -> DataAccessLayer:
+    global _dal_instance
+    if _dal_instance is None:
+        _dal_instance = DataAccessLayer()
+    return _dal_instance

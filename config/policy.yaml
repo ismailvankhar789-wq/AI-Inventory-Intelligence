@@ -1,0 +1,15 @@
+critical_ids: []
+supplier_availability: 0.95
+lead_time_days: 7
+review_period_days: 7
+service_level_regular: 0.95
+service_level_critical: 0.975
+intermittent_zero_rate_threshold: 0.5
+horizon_degradation_factor: 1.182
+ordering_cost: 50.0
+holding_cost_rate: 0.2
+unit_cost: 1.0
+seed: 42
+history_start_d: 1700
+history_end_d: 1913
+horizon_days: 28

@@ -1,0 +1,139 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.python-version
+*.manifest
+*.spec
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv/
+pip-api-venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs and temporary files
+logs/
+*.log
+*.tmp
+*.temp
+profile_*.log
+
+# Streamlit
+.streamlit/secrets.toml
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Backup and temporary files
+*.bak
+*.backup
+*.old
+*.orig
+*.patch
+*.diff
+*~
+
+# Large data files (>50MB) - use git-lfs or exclude
+# Large files should be tracked via git-lfs
+*.parquet filter=lfs diff=lfs merge=lfs -text
+*.db filter=lfs diff=lfs merge=lfs -text
+*.pkl filter=lfs diff=lfs merge=lfs -text
+*.csv filter=lfs diff=lfs merge=lfs -text
+
+# Directories with large files
+data/raw/
+data/processed/forecasting/
+models/
+checkpoints/
+
+# Individual large files (if needed for reference)
+!data/raw/calendar.csv
+!data/raw/README.md  # Just a placeholder file
+
+# Screenshots and generated images
+dashboard_*.png
+executive_dashboard.png
+inventory_optimization.png
+module4_before_simulation.png
+profilng_run_dashboard.png
+dashboard_module1_*.png
+
+# Report files
+*_AUDIT.md
+*_PERFORMANCE.md
+PHASE*_AUDIT.md
+PHASE*_PERFORMANCE.md
+PRODUCTION_*.md
+FORECASTING_PIPELINE_AUDIT.md
+
+# Test and verification scripts
+check_*.py
+find_*.py
+test_*.py
+comprehensive_fix.py
+bulk_fix.py
+debug_*.py
+count_*.py
+compare_*.py
+remove_*.py
+replace_*.py
+rewrite_app.py
+instrument_*.py
+benchmark_*.py
+profile_*.py
+
+# Generated files
+benchmark_results.json
+le_results.txt
+ansi_check.txt
+change.diff
+app_encoded.txt
+nul
+
+# Data chunk files (processed partitions)
+data/processed/chunks_rebuild/
+
+# Streamlit cache
+.streamlit/files/
+.streamlit/auth_credentials_cache.json
+.streamlit/session_state/
+
+# IDE and editor files
+.vscode/
+*.sublime-*
+*.swp
+*.swo
