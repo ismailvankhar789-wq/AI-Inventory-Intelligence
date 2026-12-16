@@ -21,7 +21,6 @@ gatherUsageStats = false
 
 [runner]
 magicEnabled = true
-fixMatplotlib = true
 
 [logger]
 level = "info"
