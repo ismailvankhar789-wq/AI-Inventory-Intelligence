@@ -2960,14 +2960,19 @@ elif module == MODULES[3]:
             )
 
             # Run on sample data using the inventory engine's run_sample function
-            df_plan = dal().load_inventory_plan()
-            if not df_plan.empty:
-                sample_ids = df_plan["id"].unique()[:100]
+            # Use lightweight ID loader to avoid loading full 36MB plan
+            sample_ids = dal().get_inventory_plan_ids()[:100]
+            if sample_ids:
                 # run_sample computes safety_stock, reorder_point, coverage_days, eoq, etc.
-                res_df = run_sample(sample_ids.tolist(), sim_policy)
+                res_df = run_sample(sample_ids, sim_policy)
 
                 if not res_df.empty:
                     st.success(f"Simulation complete — {len(res_df)} item-stores processed")
+
+                else:
+                    st.warning("Simulation returned no results.")
+            else:
+                st.warning("No inventory plan data available for simulation.")
 
                     # Summary KPI cards
                     s1, s2, s3, s4 = st.columns(4)

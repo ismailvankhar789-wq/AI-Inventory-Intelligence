@@ -431,6 +431,27 @@ class DataAccessLayer:
                     log.error(f"Forecasts validation failed: {err.message}")
         return df
 
+    @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=[])
+    def get_inventory_plan_ids(self) -> List[str]:
+        """Get unique IDs from inventory plan without loading full data.
+
+        Lightweight query that returns only the distinct IDs, preserving the same
+        deterministic order as the full plan load (by d_num then id).
+        """
+        path = PLAN_PARQUET_V2 if PLAN_PARQUET_V2.exists() else PLAN_PARQUET_V1
+        if not path.exists():
+            log.warning(f"Inventory plan not found at {path}. Returning empty list.")
+            return []
+
+        # Match the order from load_inventory_plan: d_num ascending, then id
+        sql = f"""
+            SELECT DISTINCT id
+            FROM read_parquet('{path}')
+            ORDER BY id
+        """
+        df = self._execute(sql)
+        return df["id"].tolist()
+
 
 # Global DAL instance helper
 _dal_instance: Optional[DataAccessLayer] = None

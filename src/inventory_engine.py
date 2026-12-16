@@ -194,19 +194,16 @@ def load_demand_stats(con, id_batch: List[str], cfg: PolicyConfig) -> pd.DataFra
     # Create placeholders for parameterized query
     placeholders = ",".join(["?" for _ in id_batch])
 
-    # SQL to compute statistics from M5 wide-format data using UNPIVOT
+    # SQL to compute statistics from M5 wide-format data using UNPIVOT with filter pushdown
     # DuckDB can read CSV directly and unpivot on the fly
+    # OPTIMIZATION: Filter by ID BEFORE unpivot to avoid scanning entire CSV (30,490 rows × 214 days = 6.5M rows)
+    # This reduces memory from ~6.5M rows to only requested IDs × 214 days
     day_cols_str = ",".join(day_cols)
     sql = f"""
-    WITH sales_long AS (
-        SELECT
-            id,
-            d_num,
-            sales
+    WITH filtered AS (
+        SELECT id, {day_cols_str}
         FROM read_csv_auto('{M5_SALES_CSV}')
-        UNPIVOT (
-            sales FOR d_num IN ({day_cols_str})
-        )
+        WHERE id IN ({placeholders})
     )
     SELECT
         id,
@@ -215,8 +212,10 @@ def load_demand_stats(con, id_batch: List[str], cfg: PolicyConfig) -> pd.DataFra
         AVG(CASE WHEN sales = 0 THEN 1 ELSE 0 END) AS zero_rate,
         COUNT(*) AS n_days,
         SUM(CASE WHEN sales = 0 THEN 1 ELSE 0 END) AS n_zero_days
-    FROM sales_long
-    WHERE id IN ({placeholders})
+    FROM filtered
+    UNPIVOT (
+        sales FOR d_num IN ({day_cols_str})
+    )
     GROUP BY id
     """
     params = id_batch
