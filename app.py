@@ -11,6 +11,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from pathlib import Path
 import yaml
+import duckdb
 
 from src.data_access import get_dal, M5_SALES_CSV, DataAccessLayer
 from src.model_registry import get_model_registry
@@ -1457,20 +1458,43 @@ log = logging.getLogger(__name__)
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_store_historical_sales(_dal: DataAccessLayer, days_back: int = 90) -> pd.DataFrame:
-    """Load and aggregate historical sales by store from M5 data (optimized with caching)."""
+    """Load and aggregate historical sales by store from M5 data using DuckDB (memory efficient).
+
+    OPTIMIZED: Uses DuckDB to aggregate by store directly from CSV without loading
+    full DataFrame into pandas memory (~448MB -> <1MB for result).
+    """
     try:
-        # Optimized: aggregate by store directly from wide format without full melt
-        sales_df = pd.read_csv(M5_SALES_CSV, compression="gzip" if str(M5_SALES_CSV).endswith(".gz") else None)
-
-        # Select day columns in range (last N days before d_1913)
-        start_d = 1913 - days_back + 1
-        day_cols = [f'd_{d}' for d in range(start_d, 1914) if f'd_{d}' in sales_df.columns]
-
-        if not day_cols:
+        if not M5_SALES_CSV.exists():
+            log.warning("M5 sales CSV not found")
             return pd.DataFrame()
 
-        # Sum sales per store across selected days
-        store_sales = sales_df.groupby('store_id')[day_cols].sum().sum(axis=1).reset_index()
+        # Build day column list for the requested window (last N days before d_1913)
+        start_d = max(1, 1913 - days_back + 1)
+        day_cols = [f"d_{d}" for d in range(start_d, 1914)]
+        day_cols_str = ", ".join(day_cols)
+
+        # Use DuckDB to aggregate by store directly from CSV (filter pushdown)
+        # This avoids loading 30,490 rows × N day columns into pandas
+        sql = f"""
+        SELECT
+            store_id,
+            {", ".join([f"SUM({col}) AS {col}" for col in day_cols])}
+        FROM read_csv_auto('{M5_SALES_CSV}')
+        GROUP BY store_id
+        """
+
+        con = duckdb.connect()
+        try:
+            result = con.execute(sql).fetchdf()
+        finally:
+            con.close()
+
+        if result.empty:
+            return pd.DataFrame()
+
+        # Sum across day columns for each store
+        result['Total Historical Sales'] = result[day_cols].sum(axis=1)
+        store_sales = result[['store_id', 'Total Historical Sales']].copy()
         store_sales.columns = ['Store', 'Total Historical Sales']
         store_sales = store_sales.sort_values('Total Historical Sales', ascending=False).head(10)
 
@@ -1645,7 +1669,14 @@ if module == MODULES[0]:
     # ============================================================
     # Explicit error surfacing: do NOT let @handle_errors silently return empty DataFrame
     try:
-        df_plan = dal().load_inventory_plan()
+        # Column projection: Executive Dashboard needs these columns
+        exec_cols = [
+            "id", "store_id", "item_id", "demand_segment", "d_num", "sales_pred",
+            "safety_stock", "reorder_point", "recommended_order_qty",
+            "sim_supplier_available", "deferred_quantity", "std_daily_sales",
+            "coverage_days"
+        ]
+        df_plan = dal().load_inventory_plan(columns=exec_cols)
     except Exception as e:
         import traceback
         logging.exception("Executive Dashboard: failed to load inventory plan")
@@ -2590,7 +2621,9 @@ elif module == MODULES[1]:
             st.dataframe(integrity_df[display_cols].head(20), width='stretch', hide_index=True)
             disclosure("SHA-256 hashes and modification timestamps verify forecast artifact integrity. Prototype protection flag indicates development-grade models not cleared for production use.")
 
-    df_plan = dal().load_inventory_plan()
+    # Column projection: Forecast Accuracy needs id, d_num, sales_pred, std_daily_sales, demand_segment
+        forecast_cols = ["id", "d_num", "sales_pred", "std_daily_sales", "demand_segment"]
+        df_plan = dal().load_inventory_plan(columns=forecast_cols)
 
     if df_plan.empty:
         st.warning("No inventory plan or forecast data loaded.")
@@ -2807,7 +2840,9 @@ elif module == MODULES[2]:
         "All figures are policy calculations, not actual inventory positions."
     )
 
-    df_plan = dal().load_inventory_plan()
+    # Column projection: Inventory Optimization needs id, demand_segment, d_num, safety_stock, reorder_point, coverage_days, service_level, horizon_factor
+    opt_cols = ["id", "demand_segment", "d_num", "safety_stock", "reorder_point", "coverage_days", "service_level", "horizon_factor"]
+    df_plan = dal().load_inventory_plan(columns=opt_cols)
 
     if df_plan.empty:
         st.warning("Inventory plan data not available.")
@@ -3094,7 +3129,9 @@ elif module == MODULES[4]:
         "on-hand stock, inbound POs, and supplier constraints — none of which are present in the source data."
     )
 
-    df_plan = dal().load_inventory_plan()
+    # Column projection: Replenishment needs id, demand_segment, recommended_order_qty
+    repl_cols = ["id", "demand_segment", "recommended_order_qty"]
+    df_plan = dal().load_inventory_plan(columns=repl_cols)
 
     if df_plan.empty:
         st.warning("Inventory plan data not available.")
@@ -4107,8 +4144,8 @@ elif module == MODULES[6]:
     quantile_info = registry().get_quantile_model_info()
     quantile_available = quantile_info.get("available", False)
 
-    # Check data connectivity
-    df_test = dal().load_inventory_plan()
+    # Check data connectivity - only need id column for connectivity check
+    df_test = dal().load_inventory_plan(columns=["id"])
     data_available = not df_test.empty
     item_stores = df_test["id"].nunique() if data_available and "id" in df_test.columns else 0
 

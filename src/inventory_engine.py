@@ -186,7 +186,14 @@ def load_demand_stats(con, id_batch: List[str], cfg: PolicyConfig) -> pd.DataFra
 
     # Handle empty ID batch
     if not id_batch:
-        return pd.DataFrame(columns=["id", "mean_daily_sales", "std_daily_sales", "zero_rate", "n_days", "n_zero_days"])
+        return pd.DataFrame({
+            "id": pd.array([], dtype="object"),
+            "mean_daily_sales": pd.array([], dtype="float64"),
+            "std_daily_sales": pd.array([], dtype="float64"),
+            "zero_rate": pd.array([], dtype="float64"),
+            "n_days": pd.array([], dtype="int64"),
+            "n_zero_days": pd.array([], dtype="int64")
+        })
 
     # Build day column list for the historical window
     day_cols = [f"d_{d}" for d in range(cfg.history_start_d, cfg.history_end_d + 1)]
@@ -277,7 +284,8 @@ def compute_engineering(id_batch: List[str], cfg: PolicyConfig, con) -> pd.DataF
 
     # Ensure all requested IDs are in output (even if no forecast/stats)
     # Start with a DataFrame of all requested IDs
-    base_df = pd.DataFrame({"id": id_batch})
+    # Use dtype=object to ensure consistent string dtype for merge compatibility
+    base_df = pd.DataFrame({"id": pd.array(id_batch, dtype="object")})
     df = base_df.merge(stats, on="id", how="left")
     df = df.merge(horizon, on="id", how="left")
     df["expected_demand_horizon"] = df["expected_demand_horizon"].fillna(0.0)

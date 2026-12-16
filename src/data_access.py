@@ -1,6 +1,7 @@
 """
 Data Access Layer for AI Inventory Intelligence Platform.
 Provides centralized connection pooling, cached data loaders, and DuckDB analytics queries.
+Thread-safe design for concurrent multi-user access.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from typing import Dict, List, Optional, Any
 import duckdb
 import pandas as pd
 import numpy as np
+import gc
 
 import streamlit as st
 
@@ -57,38 +59,63 @@ def _get_con(memory_limit: str = "512MB", threads: int = 2) -> duckdb.DuckDBPyCo
 
 
 class DataAccessLayer:
-    """Unified data access for the Streamlit dashboard and analytics engine."""
+    """Unified data access for the Streamlit dashboard and analytics engine.
+
+    Thread-safe: Each thread gets its own DuckDB connection via thread-local storage.
+    This avoids connection churn while maintaining isolation between concurrent users.
+    The DAL instance itself is immutable after creation (stateless configuration).
+    """
 
     def __init__(self, memory_limit: str = "512MB", threads: int = 2):
         self.memory_limit = memory_limit
         self.threads = threads
+        # Thread-local connection cache to avoid per-query connection overhead
+        self._local = threading.local()
+
+    def _get_thread_connection(self) -> duckdb.DuckDBPyConnection:
+        """Get or create a thread-local DuckDB connection."""
+        if not hasattr(self._local, 'con') or self._local.con is None:
+            self._local.con = _get_con(self.memory_limit, self.threads)
+        return self._local.con
 
     def get_connection(self) -> duckdb.DuckDBPyConnection:
-        """Return a fresh connection for each call (Streamlit-safe, no shared state)."""
-        return _get_con(self.memory_limit, self.threads)
+        """Return a thread-local connection (reused within thread, isolated across threads)."""
+        return self._get_thread_connection()
 
     def close(self):
-        """No-op: connections are short-lived and closed after each query."""
-        pass
+        """Close the thread-local connection if it exists."""
+        if hasattr(self._local, 'con') and self._local.con is not None:
+            try:
+                self._local.con.close()
+            except Exception:
+                pass
+            self._local.con = None
 
     def _con(self) -> duckdb.DuckDBPyConnection:
-        """Return a fresh connection for each call."""
-        return _get_con(self.memory_limit, self.threads)
+        """Return the thread-local connection."""
+        return self._get_thread_connection()
 
     @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.ERROR, default_return=pd.DataFrame())
     def _execute(self, sql: str, params: Optional[List] = None) -> pd.DataFrame:
-        """Execute SQL with a fresh connection, ensuring proper cleanup."""
+        """Execute SQL with a thread-local connection, ensuring proper cleanup on error."""
         con = self._con()
         try:
             if params:
                 return con.execute(sql, params).fetchdf()
             return con.execute(sql).fetchdf()
-        finally:
-            con.close()
+        except Exception:
+            # On error, close and invalidate the thread-local connection
+            # to avoid leaking a bad state to subsequent queries in this thread
+            try:
+                con.close()
+            except Exception:
+                pass
+            self._local.con = None
+            raise
 
     @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.ERROR, default_return=pd.DataFrame())
-    def load_inventory_plan(self) -> pd.DataFrame:
-        """Load Stage 5 inventory plan (v2 preferred, fallback to v1).
+    def load_inventory_plan(self, columns: Optional[List[str]] = None) -> pd.DataFrame:
+        """Load Stage 5 inventory plan (v2 preferred, fallback to v1) with optional column projection.
 
         The Stage 5 plan's composite ``id`` (M5 format ``FOODS_1_001_CA_1_validation``)
         does not carry separate ``item_id``/``store_id`` columns, which several
@@ -103,25 +130,111 @@ class DataAccessLayer:
         OPTIMIZATION: Derive item_id and store_id in DuckDB SQL using split() and
         array indexing, avoiding slow pandas str.split() + agg() operations.
         This reduces 281s string parsing to ~0.5s.
+
+        OPTIMIZATION: Column projection - when columns parameter is provided, only
+        the requested columns (plus id if needed for derivation) are loaded from
+        the Parquet file, dramatically reducing memory usage for modules that don't
+        need all 55 columns.
+
+        Args:
+            columns: Optional list of column names to load. If None, loads all columns.
+                    Requested columns are validated against the known schema.
+                    'item_id' and 'store_id' are derived from 'id' automatically.
+
+        Returns:
+            DataFrame with requested columns (and derived item_id/store_id if requested).
         """
         path = PLAN_PARQUET_V2 if PLAN_PARQUET_V2.exists() else PLAN_PARQUET_V1
         if not path.exists():
             log.warning(f"Inventory plan not found at {path}. Returning empty DataFrame.")
             return pd.DataFrame()
 
+        # Validate requested columns against known schema
+        all_columns = [
+            "id", "d_num", "date", "sales_pred", "model", "mean_daily_sales",
+            "std_daily_sales", "zero_rate", "n_days", "demand_segment",
+            "is_intermittent", "is_critical", "z_score", "service_level",
+            "day_offset", "horizon_factor", "assumed_lead_time_days",
+            "assumed_review_period_days", "assumed_service_level_regular",
+            "assumed_service_level_critical", "assumed_supplier_availability",
+            "assumed_horizon_degradation_factor", "assumed_intermittent_threshold",
+            "safety_stock_day1", "safety_stock", "reorder_point", "coverage_days",
+            "expected_units_day", "expected_demand_horizon", "sim_on_hand_units",
+            "sim_in_transit_units", "sim_supplier_available", "supplier_unavailable",
+            "deferred_quantity", "recommended_order_qty", "recommended_order_qty_fulfilled",
+            "target_level", "eoq_reference", "eoq_is_estimated_reference",
+            "eoq_assumed_ordering_cost", "eoq_assumed_holding_cost_rate",
+            "eoq_assumed_unit_cost", "flag_intermittent", "flag_zero_demand_history",
+            "flag_low_history", "flag_critical", "invalid_data", "data_quality_flag",
+            "actionable_replenishment", "simulated_data", "forecast_integrity_mtime",
+            "forecast_integrity_sha256", "stage5_prototype_protected"
+        ]
+
+        # Columns that require 'id' for derivation
+        needs_id_for_derivation = {"item_id", "store_id"}
+
+        if columns:
+            # Validate columns
+            invalid_cols = [c for c in columns if c not in all_columns and c not in needs_id_for_derivation]
+            if invalid_cols:
+                log.warning(f"load_inventory_plan: Invalid columns requested: {invalid_cols}. Ignoring.")
+                columns = [c for c in columns if c in all_columns or c in needs_id_for_derivation]
+
+            # Check if we need id for derivation
+            need_id = any(c in needs_id_for_derivation for c in columns)
+            select_cols = columns[:]
+            if need_id and "id" not in select_cols:
+                select_cols = ["id"] + select_cols
+
+            # Build column list for SQL
+            col_str = ", ".join(select_cols)
+        else:
+            col_str = "*"
+
         # OPTIMIZATION: Use DuckDB's split() and string concatenation to derive
         # item_id (first 3 underscore-separated parts) and store_id (parts 3-4)
         # M5 format: category_subcategory_itemid_state_storenum_validation
         # DuckDB uses 1-based array indexing: split(id, '_')[1] through [3] for item_id
         # This pushes string parsing to DuckDB instead of pandas (281s -> ~4s)
-        sql = f"""
-            SELECT
-                *,
-                split(id, '_')[1] || '_' || split(id, '_')[2] || '_' || split(id, '_')[3] as item_id,
-                split(id, '_')[4] || '_' || split(id, '_')[5] as store_id
-            FROM read_parquet('{path}')
-        """
+        # Use a CTE to define derived columns so they can be referenced in outer SELECT
+        if columns and ("item_id" in columns or "store_id" in columns):
+            # Build inner select columns (base columns only, no derived)
+            inner_cols = [c for c in select_cols if c != "item_id" and c != "store_id"]
+            inner_col_str = ", ".join(inner_cols)
+            # Build outer select columns (include derived)
+            outer_select = []
+            for c in select_cols:
+                if c == "item_id":
+                    outer_select.append("split(id, '_')[1] || '_' || split(id, '_')[2] || '_' || split(id, '_')[3] as item_id")
+                elif c == "store_id":
+                    outer_select.append("split(id, '_')[4] || '_' || split(id, '_')[5] as store_id")
+                else:
+                    outer_select.append(c)
+            outer_col_str = ", ".join(outer_select)
+
+            sql = f"""
+                WITH base AS (
+                    SELECT {inner_col_str} FROM read_parquet('{path}')
+                )
+                SELECT {outer_col_str} FROM base
+            """
+        elif not columns:
+            # Full load with derived columns
+            sql = f"""
+                SELECT
+                    *,
+                    split(id, '_')[1] || '_' || split(id, '_')[2] || '_' || split(id, '_')[3] as item_id,
+                    split(id, '_')[4] || '_' || split(id, '_')[5] as store_id
+                FROM read_parquet('{path}')
+            """
+        else:
+            sql = f"SELECT {col_str} FROM read_parquet('{path}')"
+
         df = self._execute(sql)
+
+        # Prompt garbage collection to release pandas DataFrame memory promptly
+        gc.collect()
+
         return df
 
     @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
@@ -154,9 +267,15 @@ class DataAccessLayer:
 
     @handle_errors(category=ErrorCategory.CALCULATION, severity=ErrorSeverity.ERROR, default_return={})
     def get_kpi_summary(self) -> Dict[str, Any]:
-        """Compute top-level platform KPIs."""
-        df = self.load_inventory_plan()
-        if df.empty:
+        """Compute top-level platform KPIs via SQL aggregation (no full DataFrame load).
+
+        This replaces the previous implementation that loaded the full 389.9 MB inventory plan
+        DataFrame into pandas. The SQL aggregation computes the same seven KPI values by
+        pushing aggregation to DuckDB, fetching only a single row result.
+        """
+        path = PLAN_PARQUET_V2 if PLAN_PARQUET_V2.exists() else PLAN_PARQUET_V1
+        if not path.exists():
+            log.warning(f"Inventory plan not found at {path}. Returning empty KPIs.")
             return {
                 "total_item_stores": 0,
                 "total_safety_stock_d1": 0.0,
@@ -167,38 +286,53 @@ class DataAccessLayer:
                 "avg_service_level": 0.95
             }
 
-        # If day-by-day rows exist, group by id to get d1 / d28 or aggregate across plan
-        # Note: stage5 plan has 28 rows per item-store (d_1914 to d_1941)
-        if "d_num" in df.columns:
-            d_min = df["d_num"].min()
-            d_max = df["d_num"].max()
-            df_d1 = df[df["d_num"] == d_min]
-            df_d28 = df[df["d_num"] == d_max]
-            ss_d1 = float(df_d1["safety_stock"].sum()) if "safety_stock" in df_d1.columns else 0.0
-            ss_d28 = float(df_d28["safety_stock"].sum()) if "safety_stock" in df_d28.columns else ss_d1
-        else:
-            ss_d1 = float(df["safety_stock"].sum()) if "safety_stock" in df.columns else 0.0
-            ss_d28 = ss_d1
+        # SQL aggregation computes KPIs directly in DuckDB - no pandas DataFrame load
+        # Matches the exact logic of the previous pandas implementation:
+        # - total_item_stores: COUNT(DISTINCT id)
+        # - total_safety_stock_d1: sum of safety_stock at d_num MIN
+        # - total_safety_stock_d28: sum of safety_stock at d_num MAX
+        # - total_horizon_demand: sum of expected_demand_horizon across all rows
+        # - regular_count: COUNT(DISTINCT id) where demand_segment = 'regular'
+        # - intermittent_count: COUNT(DISTINCT id) where demand_segment = 'intermittent'
+        # - avg_service_level: AVG(service_level) across all rows
+        sql = f"""
+        SELECT
+            COUNT(DISTINCT id) as total_item_stores,
+            SUM(CASE WHEN d_num = d_min THEN safety_stock ELSE 0 END) as total_safety_stock_d1,
+            SUM(CASE WHEN d_num = d_max THEN safety_stock ELSE 0 END) as total_safety_stock_d28,
+            SUM(expected_demand_horizon) as total_horizon_demand,
+            COUNT(DISTINCT CASE WHEN demand_segment = 'regular' THEN id END) as regular_count,
+            COUNT(DISTINCT CASE WHEN demand_segment = 'intermittent' THEN id END) as intermittent_count,
+            AVG(service_level) as avg_service_level
+        FROM (
+            SELECT *,
+                MIN(d_num) OVER () as d_min,
+                MAX(d_num) OVER () as d_max
+            FROM read_parquet('{path}')
+        )
+        """
+        result = self._execute(sql)
 
-        total_demand = float(df["expected_demand_horizon"].sum()) if "expected_demand_horizon" in df.columns else 0.0
-        unique_items = int(df["id"].nunique()) if "id" in df.columns else len(df)
+        if result.empty:
+            return {
+                "total_item_stores": 0,
+                "total_safety_stock_d1": 0.0,
+                "total_safety_stock_d28": 0.0,
+                "total_horizon_demand": 0.0,
+                "regular_count": 0,
+                "intermittent_count": 0,
+                "avg_service_level": 0.95
+            }
 
-        if "demand_segment" in df.columns:
-            seg_counts = df.groupby("demand_segment")["id"].nunique().to_dict()
-            reg_count = seg_counts.get("regular", 0)
-            int_count = seg_counts.get("intermittent", 0)
-        else:
-            reg_count = unique_items
-            int_count = 0
-
+        row = result.iloc[0]
         return {
-            "total_item_stores": unique_items,
-            "total_safety_stock_d1": ss_d1,
-            "total_safety_stock_d28": ss_d28,
-            "total_horizon_demand": total_demand,
-            "regular_count": reg_count,
-            "intermittent_count": int_count,
-            "avg_service_level": float(df["service_level"].mean()) if "service_level" in df.columns else 0.95
+            "total_item_stores": int(row["total_item_stores"]),
+            "total_safety_stock_d1": float(row["total_safety_stock_d1"]),
+            "total_safety_stock_d28": float(row["total_safety_stock_d28"]),
+            "total_horizon_demand": float(row["total_horizon_demand"]),
+            "regular_count": int(row["regular_count"]),
+            "intermittent_count": int(row["intermittent_count"]),
+            "avg_service_level": float(row["avg_service_level"]),
         }
 
     @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
@@ -206,6 +340,9 @@ class DataAccessLayer:
         """
         Load historical actual sales for a specific item-store from M5 data.
         Returns DataFrame with columns: date, d_num, sales_actual
+
+        OPTIMIZED: Uses DuckDB to filter by item_id/store_id BEFORE unpivoting,
+        avoiding loading the full CSV into pandas memory (~23MB -> <1MB).
         """
         if not M5_SALES_CSV.exists() or not M5_CALENDAR_CSV.exists():
             log.warning("M5 sales CSV or calendar CSV not found")
@@ -221,34 +358,49 @@ class DataAccessLayer:
         m5_item_id = '_'.join(parts[:3])  # FOODS_1_001
         m5_store_id = '_'.join(parts[3:5])  # CA_1
 
-        # Load only the relevant columns to reduce memory
-        # Sales CSV has columns: id, item_id, store_id, d_1, d_2, ..., d_1913
-        sales_df = pd.read_csv(
-            M5_SALES_CSV,
-            usecols=['id', 'item_id', 'store_id'] + [f'd_{i}' for i in range(max(1, 1913 - days_back), 1914)]
+        # Build day column list for the requested window
+        start_d = max(1, 1913 - days_back + 1)
+        day_cols = [f"d_{d}" for d in range(start_d, 1914)]
+        day_cols_str = ",".join(day_cols)
+
+        # Use DuckDB to filter and unpivot in one query (filter pushdown)
+        # This avoids loading 30,490 rows × N day columns into pandas
+        sql = f"""
+        WITH filtered AS (
+            SELECT id, item_id, store_id, {day_cols_str}
+            FROM read_csv_auto('{M5_SALES_CSV}')
+            WHERE item_id = ? AND store_id = ?
         )
-        calendar_df = pd.read_csv(M5_CALENDAR_CSV, usecols=['d', 'date'])
+        SELECT
+            item_id,
+            store_id,
+            d_num,
+            sales AS sales_actual
+        FROM filtered
+        UNPIVOT (
+            sales FOR d_num IN ({day_cols_str})
+        )
+        ORDER BY d_num
+        """
+        try:
+            con = self._con()
+            melted = con.execute(sql, [m5_item_id, m5_store_id]).fetchdf()
+        except Exception as e:
+            log.warning(f"DuckDB query failed for historical actuals: {e}")
+            return pd.DataFrame()
 
-        # Filter for the item-store
-        mask = (sales_df['item_id'] == m5_item_id) & (sales_df['store_id'] == m5_store_id)
-        item_sales = sales_df[mask]
-
-        if item_sales.empty:
+        if melted.empty:
             log.debug(f"No historical data for item_id={m5_item_id}, store_id={m5_store_id}")
             return pd.DataFrame()
 
-        # Melt from wide to long
-        day_cols = [c for c in sales_df.columns if c.startswith('d_')]
-        melted = item_sales.melt(
-            id_vars=['id', 'item_id', 'store_id'],
-            value_vars=day_cols,
-            var_name='d', value_name='sales_actual'
-        )
-        melted['d_num'] = melted['d'].str.replace('d_', '').astype(int)
+        # Load calendar (small - 0.26 MB)
+        calendar_df = pd.read_csv(M5_CALENDAR_CSV, usecols=['d', 'date'])
 
-        # Merge with calendar for dates
-        melted = melted.merge(calendar_df[['d', 'date']], left_on='d', right_on='d', how='left')
+        # Extract numeric day number and merge with calendar
+        # d_num from DuckDB UNPIVOT is string like 'd_1824', calendar 'd' column is same format
+        melted = melted.merge(calendar_df[['d', 'date']], left_on='d_num', right_on='d', how='left')
         melted['date'] = pd.to_datetime(melted['date'])
+        melted['d_num'] = melted['d_num'].str.replace('d_', '').astype(int)
 
         # Filter to last N days before forecast start (d_1913)
         melted = melted[melted['d_num'] > 1913 - days_back]
@@ -258,8 +410,13 @@ class DataAccessLayer:
 
     @handle_errors(category=ErrorCategory.DATA_ACCESS, severity=ErrorSeverity.WARNING, default_return=pd.DataFrame())
     def load_forecast_integrity(self, item_ids: Optional[List[str]] = None) -> pd.DataFrame:
-        """Load forecast integrity metadata (SHA256, mtime) from inventory plan."""
-        df = self.load_inventory_plan()
+        """Load forecast integrity metadata (SHA256, mtime) from inventory plan.
+
+        OPTIMIZED: Uses column projection to load only required columns,
+        avoiding full 389.9 MB DataFrame load.
+        """
+        integrity_cols = ['id', 'd_num', 'forecast_integrity_mtime', 'forecast_integrity_sha256', 'stage5_prototype_protected']
+        df = self.load_inventory_plan(columns=integrity_cols)
         if df.empty:
             return pd.DataFrame()
 
@@ -267,9 +424,7 @@ class DataAccessLayer:
         if item_ids:
             df = df[df['id'].isin(item_ids)]
 
-        integrity_cols = ['id', 'forecast_integrity_mtime', 'forecast_integrity_sha256', 'stage5_prototype_protected']
         available_cols = [c for c in integrity_cols if c in df.columns]
-
         if not available_cols:
             return pd.DataFrame()
 
@@ -278,7 +433,9 @@ class DataAccessLayer:
             d_min = df['d_num'].min()
             df = df[df['d_num'] == d_min]
 
-        return df[available_cols].drop_duplicates().reset_index(drop=True)
+        # Drop d_num as it's not needed in output
+        output_cols = [c for c in available_cols if c != 'd_num']
+        return df[output_cols].drop_duplicates().reset_index(drop=True)
 
     # ─────────────────────────────────────────────────────────────────────────────
     # Supplier Intelligence Data Access (Phase 6.4)
