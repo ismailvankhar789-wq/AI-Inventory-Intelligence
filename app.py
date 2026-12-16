@@ -2969,11 +2969,6 @@ elif module == MODULES[3]:
                 if not res_df.empty:
                     st.success(f"Simulation complete — {len(res_df)} item-stores processed")
 
-                else:
-                    st.warning("Simulation returned no results.")
-            else:
-                st.warning("No inventory plan data available for simulation.")
-
                     # Summary KPI cards
                     s1, s2, s3, s4 = st.columns(4)
                     with s1:
@@ -3079,6 +3074,8 @@ elif module == MODULES[3]:
                         "EOQ values are <strong>estimated references only</strong> (computed from assumed ordering/holding/unit costs). "
                         "They are not optimized against actual cost data. Supplier availability is simulated via deterministic SHA-256 hashing."
                     )
+                else:
+                    st.warning("Simulation returned no results.")
             else:
                 st.warning("No inventory plan data available for simulation.")
 
