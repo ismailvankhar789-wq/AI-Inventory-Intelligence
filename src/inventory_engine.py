@@ -28,7 +28,9 @@ if not log.handlers:
 
 ROOT = Path(__file__).resolve().parent.parent
 FORECAST_PATH = ROOT / "data" / "processed" / "forecasting" / "stage4_forecasts_global_lightgbm_window2.parquet"
-SALES_PATH = ROOT / "data" / "processed" / "sales_features_rebuilt.parquet"
+# Use M5 raw sales data (exists in deployment) instead of missing sales_features_rebuilt.parquet
+M5_SALES_CSV = ROOT / "data" / "raw" / "sales_train_validation.csv.gz"
+M5_CALENDAR_CSV = ROOT / "data" / "raw" / "calendar.csv"
 OUT_DIR = ROOT / "data" / "processed" / "forecasting"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -118,8 +120,9 @@ class SimulatedSupplierProvider:
 
 def get_con() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
-    con.execute("PRAGMA memory_limit='4GB'")
-    con.execute("PRAGMA threads=4")
+    # Conservative settings for Streamlit Community Cloud (~1GB RAM limit)
+    con.execute("PRAGMA memory_limit='512MB'")
+    con.execute("PRAGMA threads=2")
     return con
 
 
@@ -167,21 +170,56 @@ def _check_stage5_artifact_protection() -> Dict[str, any]:
 
 
 def load_demand_stats(con, id_batch: List[str], cfg: PolicyConfig) -> pd.DataFrame:
-    # Use parameterized query to avoid SQL injection
+    """
+    Load historical demand statistics from M5 raw sales CSV data.
+
+    M5 format: id, item_id, dept_id, cat_id, store_id, state_id, d_1 ... d_1913
+    The 'id' column in M5 matches the format: category_subcategory_itemid_state_storenum_validation
+
+    We need to query sales for the historical period (d_num between history_start_d and history_end_d)
+    which corresponds to columns d_1700 through d_1913.
+    """
+    if not M5_SALES_CSV.exists() or not M5_CALENDAR_CSV.exists():
+        raise FileNotFoundError(
+            f"M5 sales data not found. Expected: {M5_SALES_CSV} and {M5_CALENDAR_CSV}"
+        )
+
+    # Handle empty ID batch
+    if not id_batch:
+        return pd.DataFrame(columns=["id", "mean_daily_sales", "std_daily_sales", "zero_rate", "n_days", "n_zero_days"])
+
+    # Build day column list for the historical window
+    day_cols = [f"d_{d}" for d in range(cfg.history_start_d, cfg.history_end_d + 1)]
+
+    # Create placeholders for parameterized query
     placeholders = ",".join(["?" for _ in id_batch])
+
+    # SQL to compute statistics from M5 wide-format data using UNPIVOT
+    # DuckDB can read CSV directly and unpivot on the fly
+    day_cols_str = ",".join(day_cols)
     sql = f"""
-    SELECT id,
-           AVG(sales) AS mean_daily_sales,
-           STDDEV(sales) AS std_daily_sales,
-           AVG(CASE WHEN sales = 0 THEN 1 ELSE 0 END) AS zero_rate,
-           COUNT(*) AS n_days,
-           SUM(CASE WHEN sales = 0 THEN 1 ELSE 0 END) AS n_zero_days
-    FROM read_parquet(?)
-    WHERE d_num BETWEEN ? AND ?
-      AND id IN ({placeholders})
+    WITH sales_long AS (
+        SELECT
+            id,
+            d_num,
+            sales
+        FROM read_csv_auto('{M5_SALES_CSV}')
+        UNPIVOT (
+            sales FOR d_num IN ({day_cols_str})
+        )
+    )
+    SELECT
+        id,
+        AVG(sales) AS mean_daily_sales,
+        STDDEV(sales) AS std_daily_sales,
+        AVG(CASE WHEN sales = 0 THEN 1 ELSE 0 END) AS zero_rate,
+        COUNT(*) AS n_days,
+        SUM(CASE WHEN sales = 0 THEN 1 ELSE 0 END) AS n_zero_days
+    FROM sales_long
+    WHERE id IN ({placeholders})
     GROUP BY id
     """
-    params = [str(SALES_PATH), cfg.history_start_d, cfg.history_end_d] + id_batch
+    params = id_batch
     df = con.execute(sql, params).fetchdf()
 
     # Handle missing stats - don't silently convert to zero demand

@@ -77,8 +77,8 @@ class Config:
         self._initialized = True
         self._policy_path = CONFIG_DIR / "policy.yaml"
         self._app_constants = {
-            "memory_limit": "4GB",
-            "threads": 4,
+            "memory_limit": "512MB",
+            "threads": 2,
             "history_start_d": 1700,
             "history_end_d": 1913,
             "horizon_days": 28,

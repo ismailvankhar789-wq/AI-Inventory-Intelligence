@@ -43,8 +43,13 @@ for warn in _validation["warnings"]:
     log.warning(f"Policy validation warning: {warn}")
 
 
-def _get_con(memory_limit: str = "4GB", threads: int = 4) -> duckdb.DuckDBPyConnection:
-    """Create a fresh DuckDB connection for each query (Streamlit-safe)."""
+def _get_con(memory_limit: str = "512MB", threads: int = 2) -> duckdb.DuckDBPyConnection:
+    """Create a fresh DuckDB connection for each query (Streamlit-safe).
+
+    Conservative defaults for Streamlit Community Cloud (~1GB RAM limit):
+    - 512MB memory limit leaves headroom for Streamlit, pandas, and other operations
+    - 2 threads reduces CPU contention in shared environment
+    """
     con = duckdb.connect()
     con.execute(f"PRAGMA memory_limit='{memory_limit}'")
     con.execute(f"PRAGMA threads={threads}")
@@ -54,7 +59,7 @@ def _get_con(memory_limit: str = "4GB", threads: int = 4) -> duckdb.DuckDBPyConn
 class DataAccessLayer:
     """Unified data access for the Streamlit dashboard and analytics engine."""
 
-    def __init__(self, memory_limit: str = "4GB", threads: int = 4):
+    def __init__(self, memory_limit: str = "512MB", threads: int = 2):
         self.memory_limit = memory_limit
         self.threads = threads
 
