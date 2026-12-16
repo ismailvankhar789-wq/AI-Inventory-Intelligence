@@ -5,6 +5,7 @@ Provides centralized connection pooling, cached data loaders, and DuckDB analyti
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 import duckdb
@@ -428,9 +429,12 @@ class DataAccessLayer:
 
 # Global DAL instance helper
 _dal_instance: Optional[DataAccessLayer] = None
+_dal_lock = threading.Lock()
 
 def get_dal() -> DataAccessLayer:
     global _dal_instance
     if _dal_instance is None:
-        _dal_instance = DataAccessLayer()
+        with _dal_lock:
+            if _dal_instance is None:  # Double-checked locking
+                _dal_instance = DataAccessLayer()
     return _dal_instance

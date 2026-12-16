@@ -1348,7 +1348,7 @@ hr, .stDivider {
 st.html(CUSTOM_CSS)
 
 # ============================================================
-# CONFIGURATION & DATA LAYER
+# CONFIGURATION & DATA LAYER — Lazy Initialization
 # ============================================================
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config" / "policy.yaml"
@@ -1377,9 +1377,29 @@ def load_policy_config() -> dict:
     }
 
 
-config = load_policy_config()
-dal = get_dal()
-registry = get_model_registry()
+@st.cache_resource(show_spinner=False)
+def get_config() -> dict:
+    """Lazy-loaded policy config. Initialized once per session."""
+    return load_policy_config()
+
+
+@st.cache_resource(show_spinner=False)
+def get_dal_cached() -> DataAccessLayer:
+    """Lazy-loaded DataAccessLayer. Initialized once per session."""
+    return get_dal()
+
+
+@st.cache_resource(show_spinner=False)
+def get_registry_cached():
+    """Lazy-loaded ModelRegistry. Initialized once per session (avoids LightGBM import at module level)."""
+    return get_model_registry()
+
+
+# Convenience aliases for backward compatibility during transition
+# These are callables, not values - call them to get the actual objects
+config = get_config
+dal = get_dal_cached
+registry = get_registry_cached
 
 
 # ============================================================
@@ -1411,13 +1431,13 @@ st.sidebar.markdown("---")
 st.sidebar.subheader("Active Policy")
 
 policy_rows = [
-    ("Lead Time", f"{config.get('lead_time_days', 7)} days"),
-    ("Review Period", f"{config.get('review_period_days', 7)} days"),
-    ("Regular Service Level", f"{config.get('service_level_regular', 0.95)*100:.0f}%"),
-    ("Critical Service Level", f"{config.get('service_level_critical', 0.975)*100:.1f}%"),
-    ("Intermittent Threshold", f"{config.get('intermittent_zero_rate_threshold', 0.5)} zero rate"),
-    ("Horizon Degradation", f"{config.get('horizon_degradation_factor', 1.182)}x max"),
-    ("Supplier Availability", f"{config.get('supplier_availability', 0.95)*100:.0f}%"),
+    ("Lead Time", f"{config().get('lead_time_days', 7)} days"),
+    ("Review Period", f"{config().get('review_period_days', 7)} days"),
+    ("Regular Service Level", f"{config().get('service_level_regular', 0.95)*100:.0f}%"),
+    ("Critical Service Level", f"{config().get('service_level_critical', 0.975)*100:.1f}%"),
+    ("Intermittent Threshold", f"{config().get('intermittent_zero_rate_threshold', 0.5)} zero rate"),
+    ("Horizon Degradation", f"{config().get('horizon_degradation_factor', 1.182)}x max"),
+    ("Supplier Availability", f"{config().get('supplier_availability', 0.95)*100:.0f}%"),
 ]
 
 for label, value in policy_rows:
@@ -1625,7 +1645,7 @@ if module == MODULES[0]:
     # ============================================================
     # Explicit error surfacing: do NOT let @handle_errors silently return empty DataFrame
     try:
-        df_plan = dal.load_inventory_plan()
+        df_plan = dal().load_inventory_plan()
     except Exception as e:
         import traceback
         logging.exception("Executive Dashboard: failed to load inventory plan")
@@ -1754,7 +1774,7 @@ if module == MODULES[0]:
                 supplier_avail_rate = df_d1["sim_supplier_available"].mean() * 100
                 deferred_qty = float(df_d1["deferred_quantity"].sum()) if "deferred_quantity" in df_d1.columns else 0.0
             else:
-                supplier_avail_rate = config.get("supplier_availability", 0.95) * 100
+                supplier_avail_rate = config().get("supplier_availability", 0.95) * 100
                 deferred_qty = 0.0
 
         else:
@@ -1769,7 +1789,7 @@ if module == MODULES[0]:
             rop_dn = rop_d1
             items_needing_replenishment = int((filtered_df["recommended_order_qty"] > 0).sum()) if "recommended_order_qty" in filtered_df.columns else 0
             total_rec_order_qty = float(filtered_df["recommended_order_qty"].sum()) if "recommended_order_qty" in filtered_df.columns else 0.0
-            supplier_avail_rate = config.get("supplier_availability", 0.95) * 100
+            supplier_avail_rate = config().get("supplier_availability", 0.95) * 100
             deferred_qty = 0.0
 
         # Use correct column names for demand_std
@@ -2263,7 +2283,7 @@ if module == MODULES[0]:
                 avg_coverage_days=("coverage_days", "mean"),
                 items_needing_replen=("recommended_order_qty", lambda x: (x > 0).sum() if "recommended_order_qty" in filtered_df.columns else 0),
                 total_rec_order_qty=("recommended_order_qty", "sum") if "recommended_order_qty" in filtered_df.columns else 0,
-                supplier_avail_rate=("sim_supplier_available", "mean") if "sim_supplier_available" in filtered_df.columns else config.get("supplier_availability", 0.95)
+                supplier_avail_rate=("sim_supplier_available", "mean") if "sim_supplier_available" in filtered_df.columns else config().get("supplier_availability", 0.95)
             ).reset_index()
 
             seg_comparison["supplier_avail_rate"] = seg_comparison["supplier_avail_rate"] * 100
@@ -2422,7 +2442,7 @@ if module == MODULES[0]:
                     total_deferred = unavail["deferred_quantity"].sum()
                     insights.append({
                         "finding": f"{len(unavail):,} item-stores face supplier unavailability ({len(unavail)/len(base_df)*100:.1f}% of filtered portfolio)",
-                        "evidence": f"Total deferred quantity: {total_deferred:,.0f} units. Supplier availability rate: {base_df['sim_supplier_available'].mean()*100:.1f}% vs assumed {config.get('supplier_availability', 0.95)*100:.0f}%.",
+                        "evidence": f"Total deferred quantity: {total_deferred:,.0f} units. Supplier availability rate: {base_df['sim_supplier_available'].mean()*100:.1f}% vs assumed {config().get('supplier_availability', 0.95)*100:.0f}%.",
                         "implication": "Deferred orders accumulate during supply disruptions, creating backlog that compounds over horizon. May require safety stock inflation or alternative sourcing.",
                         "action": "Activate secondary suppliers for high-deferred items. Increase review frequency for supplier-unavailable segments. Consider buffer stock for critical items.",
                         "severity": "high" if total_deferred > 1000 else "medium"
@@ -2446,7 +2466,7 @@ if module == MODULES[0]:
         if ss_growth > 15:
             insights.append({
                 "finding": f"Safety stock grows {ss_growth:.1f}% from Day 1 to Day {horizon_days} due to horizon degradation",
-                "evidence": f"Horizon degradation factor: {config.get('horizon_degradation_factor', 1.182)}x. Day 1 SS: {ss_d1:,.0f} -> Day {horizon_days} SS: {ss_dn:,.0f}. Additional investment required: {ss_dn - ss_d1:,.0f} units.",
+                "evidence": f"Horizon degradation factor: {config().get('horizon_degradation_factor', 1.182)}x. Day 1 SS: {ss_d1:,.0f} -> Day {horizon_days} SS: {ss_dn:,.0f}. Additional investment required: {ss_dn - ss_d1:,.0f} units.",
                 "implication": "Inventory carrying cost increases significantly over the forecast horizon. Capital tied up in safety stock buffers grows non-linearly.",
                 "action": "Review horizon degradation assumption. Consider shorter review periods for high-growth segments. Evaluate dynamic safety stock adjustment policies.",
                 "severity": "medium"
@@ -2556,11 +2576,11 @@ elif module == MODULES[1]:
     st.caption("LightGBM global recursive forecasts with P10/P50/P90 uncertainty bands (28-day horizon).")
 
     # Load quantile model info
-    quantile_info = registry.get_quantile_model_info()
+    quantile_info = registry().get_quantile_model_info()
     quantile_available = quantile_info.get("available", False)
 
     # Load forecast integrity metadata
-    integrity_df = dal.load_forecast_integrity()
+    integrity_df = dal().load_forecast_integrity()
 
     # Display forecast integrity metadata at top
     if not integrity_df.empty:
@@ -2570,7 +2590,7 @@ elif module == MODULES[1]:
             st.dataframe(integrity_df[display_cols].head(20), width='stretch', hide_index=True)
             disclosure("SHA-256 hashes and modification timestamps verify forecast artifact integrity. Prototype protection flag indicates development-grade models not cleared for production use.")
 
-    df_plan = dal.load_inventory_plan()
+    df_plan = dal().load_inventory_plan()
 
     if df_plan.empty:
         st.warning("No inventory plan or forecast data loaded.")
@@ -2595,7 +2615,7 @@ elif module == MODULES[1]:
             st.subheader(f"Forecast Trajectory — {selected_id} (Horizon: {actual_horizon} days)")
 
             # Load historical actuals for overlay
-            historical = dal.load_historical_actuals(selected_id, days_back=90)
+            historical = dal().load_historical_actuals(selected_id, days_back=90)
 
             # Build forecast chart with quantile bands if available
             fig = go.Figure()
@@ -2625,7 +2645,7 @@ elif module == MODULES[1]:
 
             # Quantile bands if quantile models available
             if quantile_available:
-                quantile_models = registry.load_quantile_models()
+                quantile_models = registry().load_quantile_models()
                 if quantile_models is not None:
                     q10_booster, q50_booster, q90_booster = quantile_models
                     # Generate quantile forecasts using the same feature pipeline
@@ -2787,7 +2807,7 @@ elif module == MODULES[2]:
         "All figures are policy calculations, not actual inventory positions."
     )
 
-    df_plan = dal.load_inventory_plan()
+    df_plan = dal().load_inventory_plan()
 
     if df_plan.empty:
         st.warning("Inventory plan data not available.")
@@ -2905,13 +2925,13 @@ elif module == MODULES[3]:
 
     with col1:
         st.subheader("Lead Time & Supply")
-        sim_lt = st.slider("Lead Time (Days)", 1, 30, config.get("lead_time_days", 7))
-        sim_sup = st.slider("Supplier Availability", 0.5, 1.0, config.get("supplier_availability", 0.95), 0.01)
+        sim_lt = st.slider("Lead Time (Days)", 1, 30, config().get("lead_time_days", 7))
+        sim_sup = st.slider("Supplier Availability", 0.5, 1.0, config().get("supplier_availability", 0.95), 0.01)
 
     with col2:
         st.subheader("Service Level & Horizon")
-        sim_sla = st.slider("Regular Service Level", 0.80, 0.99, config.get("service_level_regular", 0.95), 0.01)
-        sim_horizon = st.slider("Horizon (Days)", 7, 56, config.get("horizon_days", 28))
+        sim_sla = st.slider("Regular Service Level", 0.80, 0.99, config().get("service_level_regular", 0.95), 0.01)
+        sim_horizon = st.slider("Horizon (Days)", 7, 56, config().get("horizon_days", 28))
 
     st.markdown('<div class="card-gap"></div>', unsafe_allow_html=True)
 
@@ -2924,23 +2944,23 @@ elif module == MODULES[3]:
             # Build policy config from UI
             sim_policy = PolicyConfig(
                 lead_time_days=sim_lt,
-                review_period_days=config.get("review_period_days", 7),
+                review_period_days=config().get("review_period_days", 7),
                 service_level_regular=sim_sla,
                 service_level_critical=min(sim_sla + 0.025, 0.99),
-                critical_zero_rate_threshold=config.get("critical_zero_rate_threshold", 0.5),
-                ordering_cost=config.get("ordering_cost", 50.0),
-                holding_cost_rate=config.get("holding_cost_rate", 0.2),
-                unit_cost=config.get("unit_cost", 1.0),
+                critical_zero_rate_threshold=config().get("critical_zero_rate_threshold", 0.5),
+                ordering_cost=config().get("ordering_cost", 50.0),
+                holding_cost_rate=config().get("holding_cost_rate", 0.2),
+                unit_cost=config().get("unit_cost", 1.0),
                 supplier_availability=sim_sup,
-                seed=config.get("seed", 42),
-                history_start_d=config.get("history_start_d", 1700),
-                history_end_d=config.get("history_end_d", 1913),
+                seed=config().get("seed", 42),
+                history_start_d=config().get("history_start_d", 1700),
+                history_end_d=config().get("history_end_d", 1913),
                 horizon_days=sim_horizon,
-                critical_ids=config.get("critical_ids", [])
+                critical_ids=config().get("critical_ids", [])
             )
 
             # Run on sample data using the inventory engine's run_sample function
-            df_plan = dal.load_inventory_plan()
+            df_plan = dal().load_inventory_plan()
             if not df_plan.empty:
                 sample_ids = df_plan["id"].unique()[:100]
                 # run_sample computes safety_stock, reorder_point, coverage_days, eoq, etc.
@@ -3072,7 +3092,7 @@ elif module == MODULES[4]:
         "on-hand stock, inbound POs, and supplier constraints — none of which are present in the source data."
     )
 
-    df_plan = dal.load_inventory_plan()
+    df_plan = dal().load_inventory_plan()
 
     if df_plan.empty:
         st.warning("Inventory plan data not available.")
@@ -3216,12 +3236,11 @@ elif module == MODULES[5]:
     st.caption("Supplier performance analytics, risk classification, and exposure analysis across 20 suppliers and 30,490 item-store combinations (full Stage 5 portfolio coverage).")
 
     # Load data
-    dal = get_dal()
-    supplier_master = dal.load_supplier_master()
-    supplier_assignments = dal.load_supplier_assignments()
-    supplier_performance = dal.load_supplier_performance()
-    supplier_risk = dal.load_risk_classification()
-    supplier_kpis = dal.get_supplier_kpis()
+    supplier_master = dal().load_supplier_master()
+    supplier_assignments = dal().load_supplier_assignments()
+    supplier_performance = dal().load_supplier_performance()
+    supplier_risk = dal().load_risk_classification()
+    supplier_kpis = dal().get_supplier_kpis()
 
     if supplier_master.empty or supplier_risk.empty:
         st.warning("Supplier intelligence data not available. Run supplier simulation pipeline first.")
@@ -4080,15 +4099,14 @@ elif module == MODULES[6]:
     st.caption("Model registry, architecture audit, data lineage, and system health.")
 
     # System Health KPI cards
-    models = registry.list_models()
+    models = registry().list_models()
     total_models = len(models)
     total_model_size = sum(m.get("size_mb", 0) for m in models)
-    quantile_info = registry.get_quantile_model_info()
+    quantile_info = registry().get_quantile_model_info()
     quantile_available = quantile_info.get("available", False)
 
     # Check data connectivity
-    dal_test = get_dal()
-    df_test = dal_test.load_inventory_plan()
+    df_test = dal().load_inventory_plan()
     data_available = not df_test.empty
     item_stores = df_test["id"].nunique() if data_available and "id" in df_test.columns else 0
 
@@ -4158,7 +4176,7 @@ elif module == MODULES[6]:
             with st.expander("Full Model Registry (Analyst View)"):
                 st.dataframe(model_df, width='stretch', hide_index=True)
 
-                meta = registry.get_model_metadata()
+                meta = registry().get_model_metadata()
                 m1, m2 = st.columns(2)
                 with m1:
                     st.metric("Total Models", meta.get("total_models", 0))

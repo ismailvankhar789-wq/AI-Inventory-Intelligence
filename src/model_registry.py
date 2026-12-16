@@ -5,6 +5,7 @@ Discovers and loads trained LightGBM models and evaluation artifacts.
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
 import pickle
@@ -147,9 +148,12 @@ class ModelRegistry:
 
 # Global registry helper
 _registry_instance: Optional[ModelRegistry] = None
+_registry_lock = threading.Lock()
 
 def get_model_registry() -> ModelRegistry:
     global _registry_instance
     if _registry_instance is None:
-        _registry_instance = ModelRegistry()
+        with _registry_lock:
+            if _registry_instance is None:  # Double-checked locking
+                _registry_instance = ModelRegistry()
     return _registry_instance
